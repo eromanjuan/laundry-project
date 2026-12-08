@@ -69,12 +69,16 @@ async function ensureToken(db, shopId, force = false) {
 /** Shop ids with LG sync enabled (or the single id from LG_SHOP_ID). */
 async function targetShopIds(db) {
   if (process.env.LG_SHOP_ID) return [process.env.LG_SHOP_ID]
-  const snap = await db.collectionGroup('settings').where('enabled', '==', true).get()
-  const ids = new Set()
-  snap.forEach((docSnap) => {
-    if (docSnap.id === 'lgConnection') ids.add(docSnap.ref.parent.parent.id)
-  })
-  return [...ids]
+  // Enumerate shops directly instead of a collectionGroup query, which requires
+  // a Firestore collection-group index on settings.enabled. Shop count is small,
+  // and this avoids a FAILED_PRECONDITION when that index doesn't exist.
+  const shopsSnap = await db.collection('shops').get()
+  const ids = []
+  for (const shopDoc of shopsSnap.docs) {
+    const conn = (await settings(db, shopDoc.id, 'lgConnection').get()).data() || {}
+    if (conn.enabled === true) ids.push(shopDoc.id)
+  }
+  return ids
 }
 
 async function syncShop(db, shopId) {
