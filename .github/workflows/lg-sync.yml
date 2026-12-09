@@ -1,13 +1,16 @@
 name: LG Machine Sync
 
-# Runs the LG login + status sync on a schedule and writes results to Firestore.
-# No Firebase Blaze plan needed — Firestore is on the free Spark plan; this job
+# Runs the LG login + status sync and writes results to Firestore.
+# No Firebase Blaze plan needed - Firestore is on the free Spark plan; this job
 # authenticates with a service-account key stored in the FIREBASE_SERVICE_ACCOUNT
 # repository secret.
+#
+# NOTE: automatic schedule is intentionally disabled for now (was every 5 min).
+# Re-enable by restoring the `schedule` cron block below. Manual runs still work.
 
 on:
-  schedule:
-    - cron: '*/5 * * * *' # every 5 minutes (GitHub may delay runs under load)
+  # schedule:
+  #   - cron: '*/5 * * * *' # every 5 minutes (GitHub may delay runs under load)
   workflow_dispatch: {} # lets you run it manually from the Actions tab
 
 # Avoid overlapping runs if one is slow.

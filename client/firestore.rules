@@ -91,17 +91,22 @@ service cloud.firestore {
       allow delete: if isMaster();
     }
 
-    // Per-shop configuration. Pricing / LG credentials are manager-only;
-    // business, branding and payment info are readable by every member.
+    // Per-shop configuration. Secrets (LG credentials/tokens) are manager-only
+    // to read AND write. Operational config is readable by members but only
+    // managers/admins may change it (a cashier must not redirect payments or
+    // branding). `payment`/`branding` are also publicly readable because the
+    // customer track page and branded login page need them before sign-in.
+    // `lgStatus`/`lgToken` are normally written by the Admin SDK (GitHub
+    // Action / Cloud Function), which bypasses rules.
     match /shops/{shopId}/settings/{key} {
       allow read: if isMaster()
-        || isActiveMember(shopId)
-        || (get(shopPath(shopId)).data.ownerUid == request.auth.uid);
+        || key in ['payment', 'branding']
+        || (key in ['lgConnection', 'lgToken']
+            ? isShopManager(shopId)
+            : (isActiveMember(shopId) || get(shopPath(shopId)).data.ownerUid == request.auth.uid));
       allow write: if isMaster()
-        || (isActiveMember(shopId)
-            && (key != 'pricing' || isShopManager(shopId))
-            && (key != 'lgConnection' || isShopManager(shopId))
-            && (key != 'lgToken' || isShopManager(shopId)));
+        || (isShopManager(shopId)
+            && (key != 'lgToken' || isMaster()));
     }
 
     // =====================================================================
@@ -149,7 +154,10 @@ service cloud.firestore {
     //  Username → email lookup (needed before sign-in)
     // =====================================================================
     match /usernames/{name} {
-      allow read: if true;
+      // `get` (not `list`) so a client can resolve one known username during
+      // sign-in, but cannot enumerate every user's email/uid/shop.
+      allow get: if true;
+      allow list: if isMaster();
       allow create: if isMaster()
         || (request.auth != null
             && (request.resource.data.uid == request.auth.uid
@@ -230,17 +238,17 @@ service cloud.firestore {
     match /cashPayments/{id} {
       allow read: if canReadTenant(resource.data.shopId);
       allow create: if canWriteTenant(request.resource.data.shopId);
-      allow update: if canWriteTenant(resource.data.shopId)
+      allow update: if canWriteTenant(request.resource.data.shopId)
         && request.resource.data.shopId == resource.data.shopId;
-      allow delete: if canWriteTenant(resource.data.shopId);
+      allow delete: if isMaster() || isShopManager(resource.data.shopId);
     }
 
     match /collections/{id} {
       allow read: if canReadTenant(resource.data.shopId);
       allow create: if canWriteTenant(request.resource.data.shopId);
-      allow update: if canWriteTenant(resource.data.shopId)
+      allow update: if canWriteTenant(request.resource.data.shopId)
         && request.resource.data.shopId == resource.data.shopId;
-      allow delete: if canWriteTenant(resource.data.shopId);
+      allow delete: if isMaster() || isShopManager(resource.data.shopId);
     }
 
     // Staff notifications ("the wash on #1031 is done", "#1031 moved to
@@ -252,12 +260,13 @@ service cloud.firestore {
     match /staffAlerts/{id} {
       allow read: if canReadTenant(resource.data.shopId);
       allow create: if isMaster() || canWriteTenant(request.resource.data.shopId);
-      // Acknowledging only ever appends the caller's own uid to the list.
+      // Acknowledging only ever appends the caller's own uid to the list (never removes others).
       allow update: if isMaster() || (canReadTenant(resource.data.shopId)
         && request.resource.data.shopId == resource.data.shopId
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['acknowledgedBy'])
         && request.auth != null
-        && request.auth.uid in request.resource.data.acknowledgedBy);
+        && request.auth.uid in request.resource.data.acknowledgedBy
+        && request.resource.data.acknowledgedBy.hasAll(resource.data.acknowledgedBy));
       allow delete: if isMaster() || (isActiveMember(resource.data.shopId)
         && get(userPath(request.auth.uid)).data.role in ['Administrator', 'Manager']);
     }
@@ -265,7 +274,8 @@ service cloud.firestore {
     match /activity/{id} {
       allow read: if canReadTenant(resource.data.shopId);
       allow create: if canWriteTenant(request.resource.data.shopId);
-      allow update: if canWriteTenant(resource.data.shopId);
+      // Append-only audit trail: members may not rewrite or delete history.
+      allow update: if false;
       allow delete: if isMaster();
     }
 
@@ -274,22 +284,33 @@ service cloud.firestore {
     // =====================================================================
     // GCash proof-of-payment: anyone may submit a validated, size-capped image
     // for an active shop; only that shop's members may read/verify them.
+    // NOTE: public create is intentionally unauthenticated (customer flow);
+    // the app must treat proofs as unverified until a staff member confirms.
     match /paymentProofs/{id} {
       allow read: if canReadTenant(resource.data.shopId);
       allow create: if request.resource.data.jobKey is string
         && request.resource.data.image is string
         && request.resource.data.image.size() < 1000000
         && request.resource.data.shopId is string
+        && request.resource.data.reviewed == false
         && get(shopPath(request.resource.data.shopId)).data.status == 'active';
-      allow update, delete: if canReadTenant(resource.data.shopId);
+      allow update: if canReadTenant(resource.data.shopId)
+        && request.resource.data.shopId == resource.data.shopId;
+      allow delete: if isMaster() || isShopManager(resource.data.shopId);
     }
 
-    // Public order tracking — keyed by `${shopId}_${jobKey}`, no PII. Read by
+    // Public order tracking - keyed by `${shopId}_${jobKey}`, no PII. Read by
     // customers scanning a receipt QR; written only by that shop's staff.
     match /tracking/{trackId} {
       allow read: if true;
-      allow create, update: if isMaster()
-        || (isActiveMember(request.resource.data.shopId));
+      allow create: if isMaster()
+        || (isActiveMember(request.resource.data.shopId)
+            && request.resource.data.shopId is string
+            && trackId.matches('^' + request.resource.data.shopId + '_.+'));
+      allow update: if isMaster()
+        || (isActiveMember(request.resource.data.shopId)
+            && request.resource.data.shopId == resource.data.shopId
+            && trackId.matches('^' + request.resource.data.shopId + '_.+'));
       allow delete: if isMaster();
     }
 
